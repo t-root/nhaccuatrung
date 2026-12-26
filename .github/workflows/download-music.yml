@@ -1,0 +1,324 @@
+name: Download Music
+
+on:
+  workflow_dispatch:
+    inputs:
+      query:
+        description: 'Link (YouTube, Spotify, NCT, SoundCloud, TikTok...) hoặc tên bài hát'
+        required: true
+        type: string
+      artist:
+        description: 'Tên nghệ sĩ (mặc định: Other)'
+        required: false
+        default: 'Other'
+        type: string
+      title:
+        description: 'Tên bài hát muốn lưu (để trống để lấy tên gốc)'
+        required: false
+        default: ''
+        type: string
+      profile:
+        description: 'Hồ sơ lưu nhạc'
+        required: false
+        default: 'main'
+        type: choice
+        options:
+          - main
+          - bao
+          - huan
+          - nhu
+      start_time:
+        description: 'Thời gian bắt đầu cắt (VD: 0:30, để trống = từ đầu)'
+        required: false
+        default: ''
+        type: string
+      end_time:
+        description: 'Thời gian kết thúc cắt (VD: 2:45, để trống = hết bài)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: download-music
+  cancel-in-progress: false
+
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Install latest yt-dlp and verify ffmpeg
+        run: |
+          sudo curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp
+          sudo chmod a+rx /usr/local/bin/yt-dlp
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          fi
+          yt-dlp --version
+          ffmpeg -version | head -n 1
+
+      - name: Download audio and upload to GitHub
+        env:
+          INPUT_QUERY: ${{ inputs.query }}
+          INPUT_ARTIST: ${{ inputs.artist }}
+          INPUT_TITLE: ${{ inputs.title }}
+          INPUT_PROFILE: ${{ inputs.profile }}
+          INPUT_START: ${{ inputs.start_time }}
+          INPUT_END: ${{ inputs.end_time }}
+          YT_COOKIES: ${{ secrets.YT_COOKIES }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_BRANCH: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          from pathlib import Path
+
+          def sanitize(text: str, fallback: str) -> str:
+              s = re.sub(r'[\\/:*?"<>|\r\n\t]+', ' ', text or '').strip()
+              s = re.sub(r'\s+', ' ', s).strip('. ')
+              if not s or s in ('.', '..'):
+                  return fallback
+              return s[:120]
+
+          def clean_yt_title(title: str) -> str:
+              s = re.sub(r'[\(\[][^\)\]]*(official|mv|music video|lyric|audio|4k|hd|video)[^\)\]]*[\)\]]', ' ', title, flags=re.I)
+              s = re.sub(r'\|[^|]*(official|mv|music video|lyric|audio|4k|hd|video)[^|]*', ' ', s, flags=re.I)
+              s = re.sub(r'\|', ' ', s)
+              return re.sub(r'\s+', ' ', s).strip(' -') or title
+
+          def fetch_yt_oembed_title(url: str) -> str:
+              try:
+                  api = 'https://www.youtube.com/oembed?format=json&url=' + urllib.parse.quote(url, safe='')
+                  req = urllib.request.Request(api, headers={'User-Agent': 'Mozilla/5.0'})
+                  with urllib.request.urlopen(req, timeout=15) as resp:
+                      data = json.loads(resp.read().decode('utf-8'))
+                      return (data.get('title') or '').strip()
+              except Exception:
+                  return ''
+
+          def fetch_page_song_meta(url: str) -> tuple[str, str]:
+              """Đọc tên bài & từ khóa tìm kiếm từ trang Spotify / NhacCuaTui (không cần API key)."""
+              import html as html_mod
+              try:
+                  req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36'})
+                  with urllib.request.urlopen(req, timeout=15) as resp:
+                      page = resp.read().decode('utf-8', errors='ignore')
+                  m_og = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']', page, re.I)
+                  m_desc = re.search(r'<meta[^>]+property=["\']og:description["\'][^>]+content=["\']([^"\']+)["\']', page, re.I)
+                  m_title = re.search(r'<title[^>]*>([^<]+)</title>', page, re.I)
+                  raw_title = html_mod.unescape((m_og.group(1) if m_og else (m_title.group(1) if m_title else ''))).strip()
+                  raw_desc = html_mod.unescape(m_desc.group(1)).strip() if m_desc else ''
+                  # Spotify: og:title = "Lạc Trôi", og:description = "Sơn Tùng M-TP · Song · 2017"
+                  if 'spotify.com' in url.lower():
+                      artist_hint = raw_desc.split('·')[0].strip() if '·' in raw_desc else ''
+                      search_q = f'{raw_title} {artist_hint}'.strip()
+                      return raw_title, search_q
+                  # NhacCuaTui: title = "Lạc Trôi - Sơn Tùng M-TP - NhacCuaTui"
+                  cleaned = re.sub(r'\s*[-|]\s*(NhacCuaTui|NCT|Nghe nhạc.*|Tải nhạc.*)$', '', raw_title, flags=re.I).strip()
+                  return cleaned, cleaned
+              except Exception:
+                  return '', ''
+
+          query = (os.environ.get('INPUT_QUERY') or '').strip()
+          if not query:
+              sys.exit('Thiếu link hoặc tên bài hát.')
+
+          profile = (os.environ.get('INPUT_PROFILE') or 'main').strip().lower()
+          if profile not in ('main', 'bao', 'huan', 'nhu'):
+              sys.exit(f'Hồ sơ không hợp lệ: {profile}')
+
+          artist = sanitize(os.environ.get('INPUT_ARTIST') or 'Other', 'Other')
+          custom_title = (os.environ.get('INPUT_TITLE') or '').strip()
+          if custom_title.lower().endswith('.mp3'):
+              custom_title = custom_title[:-4]
+
+          tmp_dir = Path('/tmp/nhac_dl')
+          shutil.rmtree(tmp_dir, ignore_errors=True)
+          tmp_dir.mkdir(parents=True, exist_ok=True)
+
+          cookie_file = None
+          cookies_raw = (os.environ.get('YT_COOKIES') or '').strip()
+          if cookies_raw:
+              cookie_file = Path('/tmp/yt_cookies.txt')
+              cookie_file.write_text(cookies_raw, encoding='utf-8')
+
+          has_node = shutil.which('node') is not None
+
+          def run_dl(target: str, extra_args=None) -> Path | None:
+              for f in tmp_dir.glob('*'):
+                  if f.is_file():
+                      f.unlink()
+              cmd = [
+                  'yt-dlp',
+                  '--no-playlist',
+                  '--extract-audio',
+                  '--audio-format', 'mp3',
+                  '--audio-quality', '192K',
+                  '--no-warnings',
+                  '--max-filesize', '45M',
+                  '-o', str(tmp_dir / '%(title)s.%(ext)s'),
+              ]
+              if has_node:
+                  cmd += ['--js-runtimes', 'node']
+              if extra_args:
+                  cmd += extra_args
+              if cookie_file:
+                  cmd += ['--cookies', str(cookie_file)]
+              cmd.append(target)
+              print('Trying:', target, extra_args or '')
+              proc = subprocess.run(cmd, check=False)
+              if proc.returncode != 0:
+                  return None
+              mp3s = sorted(tmp_dir.glob('*.mp3'), key=lambda p: p.stat().st_mtime, reverse=True)
+              return mp3s[0] if mp3s else None
+
+          def download_exact_youtube(url: str) -> Path | None:
+              """Chỉ tải đúng video YouTube theo URL đã chọn, thử nhiều player_client thay vì thay thế bằng bài khác."""
+              attempts = []
+              if cookie_file:
+                  attempts.append(None)
+                  attempts.append(['--extractor-args', 'youtube:player_client=web,mweb'])
+              attempts.extend([
+                  ['--extractor-args', 'youtube:player_client=android_vr'],
+                  ['--extractor-args', 'youtube:player_client=tv_embedded,mweb'],
+                  ['--extractor-args', 'youtube:player_client=ios,web_safari'],
+                  None,
+              ])
+              for args in attempts:
+                  res = run_dl(url, args)
+                  if res:
+                      return res
+              return None
+
+          is_url = bool(re.match(r'^https?://', query, re.I))
+          is_yt_url = bool(re.match(r'^https?://(www\.|m\.|music\.)?(youtube\.com|youtu\.be)/', query, re.I))
+          is_spotify_or_nct = bool(re.match(r'^https?://(open\.spotify\.com|(www\.|m\.)?nhaccuatui\.com)/', query, re.I))
+          yt_clients = ['--extractor-args', 'youtube:player_client=android_vr,tv_embedded']
+
+          try:
+              src = None
+              fallback_title = ''
+
+              if is_url:
+                  if is_yt_url:
+                      fallback_title = fetch_yt_oembed_title(query)
+                      src = download_exact_youtube(query)
+                      if not src:
+                          sys.exit('Không tải được đúng video YouTube đã chọn (YouTube đang chặn IP GitHub Actions). Hãy thêm/cập nhật YT_COOKIES trong GitHub Secrets hoặc chọn bản từ tab SoundCloud.')
+                  elif is_spotify_or_nct:
+                      meta_title, meta_search = fetch_page_song_meta(query)
+                      if not meta_search:
+                          sys.exit('Không đọc được tên bài hát từ link Spotify/NhacCuaTui.')
+                      fallback_title = meta_title or meta_search
+                      print('Đã đọc tên bài từ Spotify/NCT, đang tải:', meta_search)
+                      src = run_dl(f'scsearch1:{meta_search}')
+                      if not src:
+                          src = run_dl(f'ytsearch1:{meta_search}', yt_clients if not cookie_file else None)
+                  else:
+                      src = run_dl(query)
+              else:
+                  # Tìm theo tên bài hát: ưu tiên SoundCloud (không bị chặn bot trên GitHub Actions, không cần cookie)
+                  src = run_dl(f'scsearch1:{query}')
+                  if not src:
+                      print('Không thấy trên SoundCloud, thử tìm trên YouTube...')
+                      src = run_dl(f'ytsearch1:{query}', yt_clients if not cookie_file else None)
+
+              if not src:
+                  sys.exit('Không tải được bài hát từ các nguồn khả dụng.')
+
+              def parse_sec(val: str):
+                  v = (val or '').strip()
+                  if not v:
+                      return None
+                  if not re.match(r'^\d+(:\d{1,2}){0,2}(\.\d+)?$', v):
+                      sys.exit(f'Định dạng thời gian cắt không hợp lệ: {v}')
+                  parts = v.split(':')
+                  total = 0.0
+                  for p in parts:
+                      total = total * 60.0 + float(p)
+                  return total
+
+              start_sec = parse_sec(os.environ.get('INPUT_START') or '')
+              end_sec = parse_sec(os.environ.get('INPUT_END') or '')
+              if start_sec is not None or end_sec is not None:
+                  if start_sec is not None and end_sec is not None and end_sec <= start_sec:
+                      sys.exit('Thời gian kết thúc cắt phải lớn hơn thời gian bắt đầu.')
+                  trimmed = tmp_dir / 'trimmed.mp3'
+                  ff = ['ffmpeg', '-y', '-i', str(src)]
+                  if start_sec is not None and start_sec > 0:
+                      ff += ['-ss', f'{start_sec:.3f}']
+                  if end_sec is not None:
+                      ff += ['-to', f'{end_sec:.3f}']
+                  ff += ['-vn', '-c:a', 'libmp3lame', '-b:a', '192k', str(trimmed)]
+                  print('Trimming audio:', ' '.join(ff))
+                  tr = subprocess.run(ff, check=False)
+                  if tr.returncode != 0 or not trimmed.exists() or trimmed.stat().st_size == 0:
+                      sys.exit('Cắt MP3 bằng ffmpeg thất bại.')
+                  src = trimmed
+
+              raw_bytes = src.read_bytes()
+              size_mb = len(raw_bytes) / (1024 * 1024)
+              if size_mb > 48:
+                  sys.exit(f'File quá lớn ({size_mb:.1f} MB > 48 MB).')
+
+              default_name = sanitize(fallback_title or src.stem, 'bai-hat')
+              final_base = sanitize(custom_title, default_name)
+              prefix = '' if profile == 'main' else f'users/{profile}/'
+              rel_path = f'{prefix}artist/{artist}/{final_base}.mp3'
+              encoded_path = '/'.join(urllib.parse.quote(seg, safe='') for seg in rel_path.split('/'))
+
+              repo = os.environ['GITHUB_REPOSITORY']
+              branch = os.environ.get('GITHUB_BRANCH') or 'main'
+              token = os.environ['GITHUB_TOKEN']
+              api_url = f'https://api.github.com/repos/{repo}/contents/{encoded_path}'
+              headers = {
+                  'Accept': 'application/vnd.github+json',
+                  'Authorization': f'Bearer {token}',
+                  'X-GitHub-Api-Version': '2022-11-28',
+                  'User-Agent': 'nhaccuatrung-actions',
+              }
+
+              existing_sha = None
+              try:
+                  req = urllib.request.Request(f'{api_url}?ref={urllib.parse.quote(branch)}', headers=headers)
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      existing_sha = json.loads(resp.read().decode('utf-8')).get('sha')
+              except urllib.error.HTTPError as e:
+                  if e.code != 404:
+                      raise
+
+              payload = {
+                  'message': f'Add music: {rel_path}',
+                  'content': base64.b64encode(raw_bytes).decode('ascii'),
+                  'branch': branch,
+              }
+              if existing_sha:
+                  payload['sha'] = existing_sha
+
+              put_req = urllib.request.Request(
+                  api_url,
+                  data=json.dumps(payload).encode('utf-8'),
+                  headers={**headers, 'Content-Type': 'application/json'},
+                  method='PUT',
+              )
+              with urllib.request.urlopen(put_req, timeout=120) as resp:
+                  result = json.loads(resp.read().decode('utf-8'))
+                  print(f'Uploaded: {rel_path} ({size_mb:.2f} MB) -> commit {result.get("commit", {}).get("sha", "")[:7]}')
+          finally:
+              shutil.rmtree(tmp_dir, ignore_errors=True)
+              if cookie_file and cookie_file.exists():
+                  cookie_file.unlink()
+          PY
