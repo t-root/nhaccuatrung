@@ -21,7 +21,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="styles.css?v=20261226-1">
+  <link rel="stylesheet" href="styles.css?v=20261227-1">
 </head>
 <body>
   <div class="app-shell">
@@ -289,7 +289,7 @@
         <button id="downloadNewArtistBtn" class="secondary-button download-new-artist-btn" type="button" title="Tạo nghệ sĩ mới">+ Mới</button>
       </div>
       <input id="downloadNewArtistInput" class="access-input" type="text" placeholder="Tên nghệ sĩ mới" maxlength="80" autocomplete="off" hidden>
-      <label class="access-label" for="downloadQueryInput">Link (YouTube, Spotify, NCT, SoundCloud, TikTok...) hoặc tên bài hát</label>
+      <label class="access-label" for="downloadQueryInput">Link (Zing MP3, SoundCloud, Spotify, NCT, TikTok...) hoặc tên bài hát</label>
       <div class="download-search-row">
         <input id="downloadQueryInput" class="access-input" type="text" placeholder="..." autocomplete="off">
         <button id="downloadSearchBtn" class="secondary-button" type="button">Tìm</button>
@@ -299,7 +299,6 @@
         <button type="button" class="secondary-button" data-dl-source="zing" hidden>Zing MP3</button>
         <button type="button" class="secondary-button" data-dl-source="yt">YouTube</button>
         <button type="button" class="secondary-button" data-dl-source="sc">SoundCloud</button>
-        <button type="button" class="secondary-button" data-dl-source="mp3">Nhạc MP3</button>
       </div>
       <div id="downloadResultsList" class="download-results-list" hidden></div>
       <div id="downloadLinkPreview" class="download-inline-preview download-link-preview" hidden></div>
@@ -337,7 +336,7 @@
     </div>
   </dialog>
   <script>window.FORCE_PROFILE = 'bao';</script>
-  <script src="app.js?v=20261227-2"></script>
+  <script src="app.js?v=20261227-4"></script>
   <script>
   /* Replace native select popups with themed listboxes while keeping the original fields for app logic. */
   (function setupThemedSelects() {

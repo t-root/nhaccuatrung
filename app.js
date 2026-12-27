@@ -1315,7 +1315,10 @@ async function loadLibrary() {
       const artist = parts[0].toLowerCase() === 'artist' && parts.length > 2 ? parts[1] : (parts.length > 1 ? parts[0] : 'Nhạc gốc');
       const title = parts.at(-1).replace(/\.[^.]+$/, '');
       const encodedPath = item.path.split('/').map(encodeURIComponent).join('/');
-      return normalizeTrack({ title, artist, path: item.path, sha: item.sha, src: `https://raw.githubusercontent.com/${repo.owner}/${repo.name}/${repository.default_branch}/${encodedPath}` });
+      // ID giữ theo URL gốc (yêu thích/nghe gần đây không đổi); URL phát gắn ?v=<sha> để khi file bị ghi đè (cùng tên, nội dung mới)
+      // thì cache IndexedDB / service worker / CDN raw không trả lại bản cũ.
+      const baseSrc = `https://raw.githubusercontent.com/${repo.owner}/${repo.name}/${repository.default_branch}/${encodedPath}`;
+      return normalizeTrack({ id: uid(baseSrc), title, artist, path: item.path, sha: item.sha, src: `${baseSrc}?v=${String(item.sha || '').slice(0, 12)}` });
     });
     // Thứ tự bài theo từng nghệ sĩ nằm trong artist/order.json. Nghệ sĩ đã đổi thứ tự ở máy mà chưa đẩy lên được (pending) thì giữ bản ở máy.
     if (tree.tree.some(item => item.type === 'blob' && item.path === orderFilePath)) {
@@ -1600,7 +1603,7 @@ document.querySelector('#saveReorderButton').addEventListener('click', saveReord
 document.querySelector('#cancelReorderButton').addEventListener('click', () => cancelReorder());
 function renderPlaylists() {
   const folders = artists().map(artist => `<button class="playlist-item artist-item ${view.type === 'folder' && view.value === artist ? 'active' : ''}" data-folder="${esc(artist)}"><span>▱</span><span class="artist-name">${esc(artist)}</span>${artist === DEFAULT_ARTIST ? '' : `<span class="artist-actions"><i data-edit-artist="${esc(artist)}" title="Đổi tên nghệ sĩ">✎</i><i data-delete-artist="${esc(artist)}" title="Xóa nghệ sĩ">×</i></span>`}</button>`).join('');
-  const custom = state.playlists.map(item => `<button class="playlist-item ${view.type === 'playlist' && view.value === item.id ? 'active' : ''}" data-playlist="${esc(item.id)}"><span>▤</span><span>${esc(item.name)}</span><span class="artist-actions"><i data-edit-playlist="${esc(item.id)}" title="Đổi tên playlist">✎</i><i class="playlist-delete" data-delete-playlist="${esc(item.id)}" title="Xóa playlist">×</i></span></button>`).join('');
+  const custom = state.playlists.map(item => `<button class="playlist-item ${view.type === 'playlist' && view.value === item.id ? 'active' : ''}" data-playlist="${esc(item.id)}"><span>▤</span><span class="artist-name" title="${esc(item.name)}">${esc(item.name)}</span><span class="artist-actions"><i data-edit-playlist="${esc(item.id)}" title="Đổi tên playlist">✎</i><i class="playlist-delete" data-delete-playlist="${esc(item.id)}" title="Xóa playlist">×</i></span></button>`).join('');
   els.artistList.innerHTML = folders || '<p class="sidebar-note">Chưa có nghệ sĩ</p>';
   els.playlistList.innerHTML = custom || '<p class="sidebar-note">Chưa có playlist</p>';
 }
@@ -2036,18 +2039,17 @@ document.querySelector('#folderInput').addEventListener('change', handleFolderIn
 
   // Trạng thái nguồn do workflow "Check Sources" tự kiểm tra từ GitHub Actions (sources.json). Chưa có thông tin = coi như tải được.
   let sourceStatus = null;
-  const SOURCE_NAMES = { zing: 'Zing MP3', sc: 'SoundCloud', yt: 'YouTube', mp3: 'Nhạc MP3' };
+  const SOURCE_NAMES = { zing: 'Zing MP3', sc: 'SoundCloud', yt: 'YouTube' };
   function sourceUsable(src) {
     const ok = key => !sourceStatus || sourceStatus[key]?.ok !== false;
     // Trên trình duyệt web, Zing/SoundCloud bị chặn CORS nên chỉ tìm được trong APK (vẫn dán link trực tiếp được)
     if (src === 'zing') return isNativeApp && ok('zing');
     if (src === 'sc') return isNativeApp && ok('sc');
     if (src === 'yt') return ok('yt');
-    if (src === 'mp3') return ok('zing') || ok('sc') || ok('yt'); // tab MP3 tải qua Zing/SoundCloud/YouTube
-    return true;
+    return false;
   }
   function visibleSources() {
-    return ['zing', 'sc', 'yt', 'mp3'].filter(sourceUsable);
+    return ['zing', 'sc', 'yt'].filter(sourceUsable);
   }
   function applySourceTabs() {
     if (!sourceTabs) return;
@@ -2055,14 +2057,41 @@ document.querySelector('#folderInput').addEventListener('change', handleFolderIn
       const src = btn.dataset.dlSource;
       btn.hidden = src !== 'all' && !sourceUsable(src);
     });
+    updateLinkHint();
     if (searchSource !== 'all' && !sourceUsable(searchSource)) {
       searchSource = 'all';
       sourceTabs.querySelectorAll('[data-dl-source]').forEach(b => b.classList.toggle('active', b.dataset.dlSource === 'all'));
     }
   }
+  // Link dán trực tiếp: chỉ nhận nguồn đang tải được (theo sources.json)
+  const LINK_NAMES = { zing: 'Zing MP3', sc: 'SoundCloud', yt: 'YouTube', spotify: 'Spotify', nct: 'NCT', tiktok: 'TikTok' };
+  function linkSource(url) {
+    const u = String(url || '').toLowerCase();
+    if (/youtube\.com|youtu\.be/.test(u)) return 'yt';
+    if (/soundcloud\.com/.test(u)) return 'sc';
+    if (/zingmp3\.vn|mp3\.zing\.vn/.test(u)) return 'zing';
+    if (/spotify\.com/.test(u)) return 'spotify';
+    if (/nhaccuatui\.com/.test(u)) return 'nct';
+    if (/tiktok\.com/.test(u)) return 'tiktok';
+    return '';
+  }
+  function linkUsable(key) {
+    return !key || !sourceStatus || sourceStatus[key]?.ok !== false;
+  }
+  function blockedLinkMessage(url) {
+    const key = linkSource(url);
+    if (linkUsable(key)) return '';
+    return `Link ${LINK_NAMES[key]} hiện không tải được (${sourceStatus[key]?.detail ? 'bị chặn trên máy chủ tải' : 'nguồn đang lỗi'}). Hãy dùng nguồn khác.`;
+  }
+  function updateLinkHint() {
+    const label = document.querySelector('label[for="downloadQueryInput"]');
+    if (!label) return;
+    const names = Object.keys(LINK_NAMES).filter(linkUsable).map(k => LINK_NAMES[k]);
+    label.textContent = names.length ? `Link (${names.join(', ')}) hoặc tên bài hát` : 'Tên bài hát';
+  }
   function blockedSourcesNote() {
     if (!sourceStatus) return '';
-    const off = ['zing', 'sc', 'yt'].filter(k => sourceStatus[k]?.ok === false).map(k => SOURCE_NAMES[k]);
+    const off = Object.keys(LINK_NAMES).filter(k => sourceStatus[k]?.ok === false).map(k => LINK_NAMES[k]);
     return off.length ? `Đang ẩn nguồn không tải được: ${off.join(', ')}.` : '';
   }
   async function loadSourceStatus() {
@@ -2098,14 +2127,12 @@ document.querySelector('#folderInput').addEventListener('change', handleFolderIn
     if (!sourceTabs) return;
     const ytCount = searchResults.filter(i => i.source === 'yt').length;
     const scCount = searchResults.filter(i => i.source === 'sc').length;
-    const mp3Count = searchResults.filter(i => i.source === 'mp3').length;
     const zingCount = searchResults.filter(i => i.source === 'zing').length;
     const labels = {
       all: searchResults.length ? `Tất cả (${searchResults.length})` : 'Tất cả',
       zing: zingCount ? `Zing (${zingCount})` : 'Zing MP3',
       yt: ytCount ? `YT (${ytCount})` : 'YouTube',
-      sc: scCount ? `SC (${scCount})` : 'SoundCloud',
-      mp3: mp3Count ? `MP3 (${mp3Count})` : 'Nhạc MP3'
+      sc: scCount ? `SC (${scCount})` : 'SoundCloud'
     };
     sourceTabs.querySelectorAll('[data-dl-source]').forEach(btn => {
       btn.textContent = labels[btn.dataset.dlSource] || btn.textContent;
@@ -2507,32 +2534,12 @@ document.querySelector('#folderInput').addEventListener('change', handleFolderIn
     } catch { return []; }
   }
 
-  // Nhạc MP3: tìm từ iTunes (nghe thử 30s đúng nguồn gốc bằng thẻ <audio>)
-  async function searchMp3(q) {
-    try {
-      const res = await fetchWithTimeout(`https://itunes.apple.com/search?term=${encodeURIComponent(q)}&media=music&country=VN&limit=50`, {}, 9000);
-      if (!res.ok) return [];
-      const data = await res.json();
-      return (data.results || [])
-        .filter(item => item.trackName)
-        .map(item => ({
-          id: 'mp3:' + (item.trackId || item.trackName),
-          source: 'mp3',
-          sourceLabel: 'MP3',
-          title: item.trackName,
-          author: item.artistName || '',
-          duration: item.trackTimeMillis ? Math.round(item.trackTimeMillis / 1000) : 0,
-          thumb: item.artworkUrl60 || '',
-          previewUrl: item.previewUrl || '',
-          query: `${item.trackName} ${item.artistName || ''}`.trim()
-        }));
-    } catch { return []; }
-  }
-
   async function runSearch(onlyMissing = false) {
     const q = queryInput.value.trim();
     if (!q) { setStatus('Hãy nhập tên bài hát để tìm kiếm.'); queryInput.focus(); return; }
     if (/^https?:\/\//i.test(q)) {
+      const blocked = blockedLinkMessage(q);
+      if (blocked) { resultsList.hidden = true; if (linkPreviewBox) linkPreviewBox.hidden = true; syncDirectControls(false); setStatus(blocked); return; }
       selectedResult = null;
       resultsList.hidden = true;
       renderDirectLinkPanel(q);
@@ -2571,7 +2578,7 @@ document.querySelector('#folderInput').addEventListener('change', handleFolderIn
     searchBtn.disabled = true;
     setStatus('');
     try {
-      const fetchers = { zing: searchZing, yt: searchYouTube, sc: searchSoundCloud, mp3: searchMp3 };
+      const fetchers = { zing: searchZing, yt: searchYouTube, sc: searchSoundCloud };
       const resultsBySource = {};
       await Promise.all(toFetch.map(async src => {
         resultsBySource[src] = await fetchers[src](q);
@@ -2582,16 +2589,14 @@ document.querySelector('#folderInput').addEventListener('change', handleFolderIn
       const buckets = {
         zing: resultsBySource.zing || kept.filter(i => i.source === 'zing'),
         sc: resultsBySource.sc || kept.filter(i => i.source === 'sc'),
-        yt: resultsBySource.yt || kept.filter(i => i.source === 'yt'),
-        mp3: resultsBySource.mp3 || kept.filter(i => i.source === 'mp3')
+        yt: resultsBySource.yt || kept.filter(i => i.source === 'yt')
       };
       const merged = [];
-      const maxLen = Math.max(buckets.zing.length, buckets.sc.length, buckets.yt.length, buckets.mp3.length);
+      const maxLen = Math.max(buckets.zing.length, buckets.sc.length, buckets.yt.length);
       for (let i = 0; i < maxLen; i++) {
         if (buckets.zing[i]) merged.push(buckets.zing[i]);
         if (buckets.sc[i]) merged.push(buckets.sc[i]);
         if (buckets.yt[i]) merged.push(buckets.yt[i]);
-        if (buckets.mp3[i]) merged.push(buckets.mp3[i]);
       }
       searchResults = merged;
       renderSearchResults();
@@ -2691,6 +2696,8 @@ document.querySelector('#folderInput').addEventListener('change', handleFolderIn
     const item = targetItem && typeof targetItem === 'object' && 'query' in targetItem ? targetItem : null;
     const query = item ? item.query : (selectedResult ? selectedResult.query : rawQuery);
     if (!query) { setStatus('Hãy nhập tên bài hát hoặc dán link nhạc.'); queryInput.focus(); return; }
+    const blockedLink = /^https?:\/\//i.test(query) ? blockedLinkMessage(query) : '';
+    if (blockedLink) { setStatus(blockedLink); return; }
     const rawTitle = item ? (item.customTitle ?? '') : titleInput.value;
     const title = rawTitle.replace(/[\\/:*?"<>|]/g, '').trim();
     const startTime = normalizeTrimInput(item ? item.trimStart : directTrimStart);
