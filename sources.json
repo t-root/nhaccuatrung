@@ -1,5 +1,5 @@
 {
-  "checked_at": "2026-12-27T07:09:01Z",
+  "checked_at": "2026-12-27T07:39:19Z",
   "sources": {
     "zing": {
       "ok": true,
@@ -12,6 +12,18 @@
     "yt": {
       "ok": false,
       "detail": "ERROR: [youtube] jNQXAC9IVRw: Sign in to confirm you’re not a bot. This helps protect our community. Use --cookies-from-browser or --cookies for the authentication. See  https://github.com/yt-dlp/yt-d | chưa có YT_COOKIES"
+    },
+    "tiktok": {
+      "ok": true,
+      "detail": ""
+    },
+    "spotify": {
+      "ok": true,
+      "detail": ""
+    },
+    "nct": {
+      "ok": true,
+      "detail": ""
     }
   }
 }
