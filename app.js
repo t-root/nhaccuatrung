@@ -614,7 +614,7 @@ const DEFAULT_ARTIST = 'Other';
 function artists() { return [DEFAULT_ARTIST, ...new Set([...seedTracks.map(track => track.artist), ...artistKeeps].filter(name => name !== DEFAULT_ARTIST))]; }
 function esc(text) { return String(text).replace(/[&<>'"]/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' })[char]); }
 function formatTime(seconds) { if (!Number.isFinite(seconds)) return '0:00'; return `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`; }
-function showToast(message) { clearTimeout(toastTimer); els.toast.textContent = message; els.toast.classList.add('visible'); toastTimer = setTimeout(() => els.toast.classList.remove('visible'), 2800); }
+function showToast(message, ms = 2800) { clearTimeout(toastTimer); els.toast.textContent = message; els.toast.classList.add('visible'); toastTimer = setTimeout(() => els.toast.classList.remove('visible'), ms); }
 function durationLabel(tracks) { if (!tracks.length) return '0:00'; if (tracks.some(track => !Number.isFinite(track.duration))) return 'đang tính thời lượng'; return formatTime(tracks.reduce((total, track) => total + track.duration, 0)); }
 function loadTrackDuration(track) {
   if (Number.isFinite(track.duration)) return Promise.resolve(track.duration);
@@ -2543,6 +2543,22 @@ document.querySelector('#folderInput').addEventListener('change', handleFolderIn
     setTimeout(() => queryInput.focus(), 60);
   }
 
+  // Đọc lý do lỗi mà workflow ghi bằng ::error:: (annotation) để hiện đúng nguyên nhân cho người dùng
+  async function fetchRunFailureReason(run, headers) {
+    try {
+      const jobsRes = await fetch(`${run.jobs_url}?_=${Date.now()}`, { headers, cache: 'no-store' });
+      if (!jobsRes.ok) return '';
+      const jobs = (await jobsRes.json()).jobs || [];
+      const job = jobs.find(j => j.conclusion === 'failure') || jobs[0];
+      if (!job) return '';
+      const annRes = await fetch(`https://api.github.com/repos/${githubRepo.owner}/${githubRepo.name}/check-runs/${job.id}/annotations`, { headers, cache: 'no-store' });
+      if (!annRes.ok) return '';
+      const notes = await annRes.json();
+      const hit = (Array.isArray(notes) ? notes : []).find(a => a.message && !/^Process completed with exit code/i.test(a.message));
+      return hit ? String(hit.message).replace(/^ERROR:\s*/i, '').slice(0, 300) : '';
+    } catch { return ''; }
+  }
+
   async function watchWorkflowRun(startedAt, label, artist) {
     const token = getGitHubToken();
     if (!token || !githubRepo) return;
@@ -2569,7 +2585,10 @@ document.querySelector('#folderInput').addEventListener('change', handleFolderIn
             refreshAfterGitChange();
             showToast(`Đã tải xong “${label}” vào “${artist}”!`);
           } else {
-            showToast(`Không tải được đúng bản “${label}” (xem chi tiết trong GitHub Actions hoặc thử nguồn SoundCloud).`);
+            const reason = await fetchRunFailureReason(run, headers);
+            showToast(reason
+              ? `Không tải được “${label}”: ${reason}`
+              : `Không tải được đúng bản “${label}” (xem chi tiết trong GitHub Actions hoặc thử nguồn SoundCloud).`, reason ? 9000 : 4500);
           }
           return;
         }
@@ -2601,6 +2620,11 @@ document.querySelector('#folderInput').addEventListener('change', handleFolderIn
     const artist = createdArtist || artistSelect.value || DEFAULT_ARTIST;
     const token = getGitHubToken();
     if (!token || !githubRepo) { setStatus('Chưa có khóa GitHub để tải nhạc.'); return; }
+    // Gửi kèm tên gốc + nghệ sĩ + thời lượng của bản đã chọn để workflow tải đúng phiên bản (không lấy nhầm remix/cover...)
+    const picked = item || selectedResult;
+    const expect = picked && picked.query === query
+      ? JSON.stringify({ title: picked.title || '', artist: picked.author || '', duration: Math.round(Number(picked.duration) || 0) })
+      : '';
 
     confirmBtn.disabled = true;
     if (triggerBtn) triggerBtn.disabled = true;
@@ -2618,7 +2642,7 @@ document.querySelector('#folderInput').addEventListener('change', handleFolderIn
         },
         body: JSON.stringify({
           ref: githubBranch,
-          inputs: { query, artist, title, profile: activeProfile, start_time: startTime, end_time: endTime }
+          inputs: { query, artist, title, profile: activeProfile, start_time: startTime, end_time: endTime, expect }
         })
       });
       if (!response.ok) {

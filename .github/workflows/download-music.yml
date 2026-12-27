@@ -37,6 +37,11 @@ on:
         required: false
         default: ''
         type: string
+      expect:
+        description: 'JSON thông tin bản đã chọn để đối chiếu đúng phiên bản: {"title","artist","duration"} (tùy chọn)'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: write
@@ -48,11 +53,12 @@ concurrency:
 jobs:
   download:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
     steps:
       - name: Install latest yt-dlp and verify ffmpeg
         run: |
-          sudo curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp
+          # Bản standalone đã kèm sẵn bộ giải JS challenge (EJS) của YouTube, không phụ thuộc Python của runner
+          sudo curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux -o /usr/local/bin/yt-dlp
           sudo chmod a+rx /usr/local/bin/yt-dlp
           if ! command -v ffmpeg >/dev/null 2>&1; then
             sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
@@ -68,6 +74,7 @@ jobs:
           INPUT_PROFILE: ${{ inputs.profile }}
           INPUT_START: ${{ inputs.start_time }}
           INPUT_END: ${{ inputs.end_time }}
+          INPUT_EXPECT: ${{ inputs.expect }}
           YT_COOKIES: ${{ secrets.YT_COOKIES }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
@@ -81,10 +88,17 @@ jobs:
           import shutil
           import subprocess
           import sys
+          import unicodedata
           import urllib.error
           import urllib.parse
           import urllib.request
           from pathlib import Path
+
+          def fail(msg: str):
+              """Thoát kèm annotation ::error:: để app đọc được lý do thật qua GitHub API."""
+              one_line = re.sub(r'\s+', ' ', msg).strip().replace('%', '%25')
+              print(f'::error title=Download Music::{one_line}', flush=True)
+              sys.exit(1)
 
           def sanitize(text: str, fallback: str) -> str:
               s = re.sub(r'[\\/:*?"<>|\r\n\t]+', ' ', text or '').strip()
@@ -92,12 +106,6 @@ jobs:
               if not s or s in ('.', '..'):
                   return fallback
               return s[:120]
-
-          def clean_yt_title(title: str) -> str:
-              s = re.sub(r'[\(\[][^\)\]]*(official|mv|music video|lyric|audio|4k|hd|video)[^\)\]]*[\)\]]', ' ', title, flags=re.I)
-              s = re.sub(r'\|[^|]*(official|mv|music video|lyric|audio|4k|hd|video)[^|]*', ' ', s, flags=re.I)
-              s = re.sub(r'\|', ' ', s)
-              return re.sub(r'\s+', ' ', s).strip(' -') or title
 
           def fetch_yt_oembed_title(url: str) -> str:
               try:
@@ -109,41 +117,158 @@ jobs:
               except Exception:
                   return ''
 
-          def fetch_page_song_meta(url: str) -> tuple[str, str]:
-              """Đọc tên bài & từ khóa tìm kiếm từ trang Spotify / NhacCuaTui (không cần API key)."""
+          def fetch_page_song_meta(url: str) -> tuple[str, str, str, float]:
+              """Đọc tên bài, nghệ sĩ, thời lượng từ trang Spotify / NhacCuaTui (không cần API key)."""
               import html as html_mod
               try:
                   req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36'})
                   with urllib.request.urlopen(req, timeout=15) as resp:
                       page = resp.read().decode('utf-8', errors='ignore')
-                  m_og = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']', page, re.I)
-                  m_desc = re.search(r'<meta[^>]+property=["\']og:description["\'][^>]+content=["\']([^"\']+)["\']', page, re.I)
+                  def meta(attr, name):
+                      m = re.search(rf'<meta[^>]+{attr}=["\']{re.escape(name)}["\'][^>]+content=["\']([^"\']+)["\']', page, re.I)
+                      return html_mod.unescape(m.group(1)).strip() if m else ''
                   m_title = re.search(r'<title[^>]*>([^<]+)</title>', page, re.I)
-                  raw_title = html_mod.unescape((m_og.group(1) if m_og else (m_title.group(1) if m_title else ''))).strip()
-                  raw_desc = html_mod.unescape(m_desc.group(1)).strip() if m_desc else ''
+                  raw_title = meta('property', 'og:title') or (html_mod.unescape(m_title.group(1)).strip() if m_title else '')
+                  raw_desc = meta('property', 'og:description')
+                  try:
+                      duration = float(meta('name', 'music:duration') or meta('property', 'music:duration') or 0)
+                  except ValueError:
+                      duration = 0.0
                   # Spotify: og:title = "Lạc Trôi", og:description = "Sơn Tùng M-TP · Song · 2017"
                   if 'spotify.com' in url.lower():
                       artist_hint = raw_desc.split('·')[0].strip() if '·' in raw_desc else ''
-                      search_q = f'{raw_title} {artist_hint}'.strip()
-                      return raw_title, search_q
+                      return raw_title, artist_hint, f'{raw_title} {artist_hint}'.strip(), duration
                   # NhacCuaTui: title = "Lạc Trôi - Sơn Tùng M-TP - NhacCuaTui"
                   cleaned = re.sub(r'\s*[-|]\s*(NhacCuaTui|NCT|Nghe nhạc.*|Tải nhạc.*)$', '', raw_title, flags=re.I).strip()
-                  return cleaned, cleaned
+                  parts = [p.strip() for p in cleaned.split(' - ')]
+                  song, art = (parts[0], parts[1]) if len(parts) >= 2 else (cleaned, '')
+                  return song, art, cleaned, duration
               except Exception:
-                  return '', ''
+                  return '', '', '', 0.0
 
+          # ---------- Đối chiếu đúng phiên bản (gốc / remix / lofi / cover / live / karaoke ...) ----------
+          def norm(text: str) -> str:
+              s = unicodedata.normalize('NFD', (text or '').replace('đ', 'd').replace('Đ', 'D'))
+              s = ''.join(ch for ch in s if unicodedata.category(ch) != 'Mn').lower()
+              return re.sub(r'[^a-z0-9]+', ' ', s).strip()
+
+          VERSION_GROUPS = {
+              'remix': ['remix', 'rmx', 'vinahouse', 'edm', 'bass boosted', 'bootleg'],
+              'lofi': ['lofi', 'lo fi'],
+              'cover': ['cover'],
+              'live': ['live', 'live version', 'live session', 'concert'],
+              'karaoke': ['karaoke', 'beat', 'instrumental', 'backing track', 'minus one'],
+              'speed': ['speed up', 'sped up', 'speedup', 'nightcore'],
+              'slowed': ['slowed', 'reverb'],
+              '8d': ['8d'],
+              'mashup': ['mashup', 'mash up', 'mixtape', 'medley', 'mix list', 'lien khuc'],
+              'long': ['1 hour', '1h', '2 hour', '10 hour', 'loop', 'one hour'],
+              'acoustic': ['acoustic', 'piano version', 'guitar version', 'unplugged'],
+              'tiktok': ['tiktok', 'tik tok'],
+              'ringtone': ['nhac chuong', 'ringtone'],
+              'remake': ['remake'],
+              'short': ['shorts', 'teaser'],
+          }
+          VERSION_WORDS = sorted({w for ws in VERSION_GROUPS.values() for w in ws}, key=len, reverse=True)
+          FILLER_WORDS = {'official', 'music', 'video', 'mv', 'audio', 'lyric', 'lyrics', 'lyrical', 'visualizer',
+                          'version', 'ver', 'prod', 'ft', 'feat', 'x', 'hd', '4k', 'full', 'the', 'ban', 'chinh', 'thuc'}
+
+          def version_tags(text: str) -> set:
+              t = f' {norm(text)} '
+              return {g for g, words in VERSION_GROUPS.items() if any(f' {w} ' in t for w in words)}
+
+          def core_tokens(title: str) -> list:
+              """Token tên bài (bỏ phần trong ngoặc, từ phiên bản và từ đệm)."""
+              s = re.sub(r'[\(\[\{][^\)\]\}]*[\)\]\}]', ' ', title or '')
+              s = re.split(r'\s[|\-–—]\s', s)[0] if re.search(r'\s[|\-–—]\s', s) else s
+              t = f' {norm(s)} '
+              for w in VERSION_WORDS:
+                  t = t.replace(f' {w} ', ' ')
+              return [w for w in t.split() if w not in FILLER_WORDS]
+
+          def fmt_dur(sec) -> str:
+              try:
+                  sec = int(round(float(sec)))
+              except (TypeError, ValueError):
+                  return '?'
+              return f'{sec // 60}:{sec % 60:02d}'
+
+          def evaluate(cand: dict, exp_title: str, exp_artist: str, exp_dur: float, raw_query: str):
+              """Trả về (điểm, None) nếu hợp lệ hoặc (None, lý do loại)."""
+              title = cand.get('title') or ''
+              hay = f" {norm(title + ' ' + (cand.get('uploader') or ''))} "
+              hay_words = set(hay.split())
+              ref_text = exp_title or raw_query
+              want = version_tags(ref_text)
+              got = version_tags(title)
+              if got - want:
+                  return None, 'khác phiên bản: ' + ', '.join(sorted(got - want))
+              if want - got:
+                  return None, 'thiếu phiên bản: ' + ', '.join(sorted(want - got))
+              if exp_title:
+                  need = core_tokens(exp_title)
+                  missing = [w for w in need if w not in hay_words]
+                  if need and missing:
+                      return None, 'sai tên bài (thiếu: ' + ' '.join(missing) + ')'
+              else:
+                  need = core_tokens(raw_query)
+                  if need:
+                      hit = sum(1 for w in need if w in hay_words)
+                      if hit / len(need) < 0.75:
+                          return None, f'sai tên bài ({hit}/{len(need)} từ khớp)'
+              score = 0.0
+              dur = cand.get('duration')
+              if exp_dur and exp_dur > 0:
+                  if not dur:
+                      return None, 'không rõ thời lượng để đối chiếu'
+                  tol = max(5.0, exp_dur * 0.03)
+                  diff = abs(float(dur) - exp_dur)
+                  if diff > tol:
+                      return None, f'lệch thời lượng {fmt_dur(dur)} vs {fmt_dur(exp_dur)}'
+                  score += 50 - diff * 3
+              elif dur and (float(dur) > 900 or float(dur) < 45):
+                  return None, f'thời lượng bất thường {fmt_dur(dur)}'
+              if exp_artist:
+                  art = [w for w in norm(exp_artist).split() if w not in FILLER_WORDS]
+                  if art and all(w in hay_words or w in hay.replace(' ', '') for w in art):
+                      score += 20
+              if 'official' in hay:
+                  score += 5
+              # Phạt từ thừa trong tên (vd. "Zyno") để ưu tiên bản có tên khớp nhất
+              known = set(core_tokens(ref_text)) | set(norm(exp_artist).split())
+              extra = [w for w in core_tokens(title) if w not in known and not w.isdigit()]
+              score -= min(20, 4 * len(extra))
+              return score, None
+
+          # ---------- Chuẩn bị ----------
           query = (os.environ.get('INPUT_QUERY') or '').strip()
           if not query:
-              sys.exit('Thiếu link hoặc tên bài hát.')
+              fail('Thiếu link hoặc tên bài hát.')
 
           profile = (os.environ.get('INPUT_PROFILE') or 'main').strip().lower()
           if profile not in ('main', 'bao', 'huan', 'nhu'):
-              sys.exit(f'Hồ sơ không hợp lệ: {profile}')
+              fail(f'Hồ sơ không hợp lệ: {profile}')
 
           artist = sanitize(os.environ.get('INPUT_ARTIST') or 'Other', 'Other')
           custom_title = (os.environ.get('INPUT_TITLE') or '').strip()
           if custom_title.lower().endswith('.mp3'):
               custom_title = custom_title[:-4]
+
+          expect = {}
+          try:
+              raw_expect = (os.environ.get('INPUT_EXPECT') or '').strip()
+              if raw_expect:
+                  expect = json.loads(raw_expect) or {}
+          except Exception:
+              print('Bỏ qua expect không hợp lệ')
+          exp_title = str(expect.get('title') or '').strip()
+          exp_artist = str(expect.get('artist') or '').strip()
+          try:
+              exp_dur = float(expect.get('duration') or 0)
+          except (TypeError, ValueError):
+              exp_dur = 0.0
+          if expect:
+              print(f'Bản cần tải: "{exp_title}" - {exp_artist} ({fmt_dur(exp_dur) if exp_dur else "?"})')
 
           tmp_dir = Path('/tmp/nhac_dl')
           shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -154,48 +279,76 @@ jobs:
           if cookies_raw:
               cookie_file = Path('/tmp/yt_cookies.txt')
               cookie_file.write_text(cookies_raw, encoding='utf-8')
+          print('YT_COOKIES:', 'có' if cookie_file else 'KHÔNG có (YouTube gần như luôn chặn IP GitHub Actions)')
 
           has_node = shutil.which('node') is not None
+          last_errors = []
+
+          def base_cmd():
+              cmd = ['yt-dlp', '--no-playlist']
+              if has_node:
+                  cmd += ['--js-runtimes', 'node']
+              return cmd
 
           def run_dl(target: str, extra_args=None) -> Path | None:
               for f in tmp_dir.glob('*'):
                   if f.is_file():
                       f.unlink()
-              cmd = [
-                  'yt-dlp',
-                  '--no-playlist',
+              cmd = base_cmd() + [
                   '--extract-audio',
                   '--audio-format', 'mp3',
                   '--audio-quality', '192K',
-                  '--no-warnings',
                   '--max-filesize', '45M',
                   '-o', str(tmp_dir / '%(title)s.%(ext)s'),
               ]
-              if has_node:
-                  cmd += ['--js-runtimes', 'node']
               if extra_args:
                   cmd += extra_args
               if cookie_file:
                   cmd += ['--cookies', str(cookie_file)]
               cmd.append(target)
-              print('Trying:', target, extra_args or '')
-              proc = subprocess.run(cmd, check=False)
+              print('Trying:', target, extra_args or '', flush=True)
+              proc = subprocess.run(cmd, check=False, capture_output=True, text=True, encoding='utf-8', errors='replace')
+              out = (proc.stdout or '') + (proc.stderr or '')
+              print(out[-3000:], flush=True)
               if proc.returncode != 0:
+                  errs = [l.strip() for l in out.splitlines() if l.startswith('ERROR')]
+                  if errs:
+                      last_errors.append(errs[-1])
                   return None
               mp3s = sorted(tmp_dir.glob('*.mp3'), key=lambda p: p.stat().st_mtime, reverse=True)
               return mp3s[0] if mp3s else None
 
+          def search(prefix: str, q: str, n: int) -> list:
+              cmd = base_cmd() + ['--flat-playlist', '-J', '--no-warnings', f'{prefix}{n}:{q}']
+              try:
+                  proc = subprocess.run(cmd, check=False, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=90)
+                  data = json.loads(proc.stdout or '{}')
+              except Exception as e:
+                  print(f'Tìm {prefix} lỗi: {e}')
+                  return []
+              out = []
+              for e in data.get('entries') or []:
+                  url = e.get('webpage_url') or e.get('url')
+                  if not url:
+                      continue
+                  out.append({
+                      'title': e.get('title') or '',
+                      'uploader': e.get('uploader') or e.get('channel') or '',
+                      'duration': e.get('duration'),
+                      'url': url,
+                      'src': 'SoundCloud' if prefix.startswith('sc') else 'YouTube',
+                  })
+              return out
+
           def download_exact_youtube(url: str) -> Path | None:
-              """Chỉ tải đúng video YouTube theo URL đã chọn, thử nhiều player_client thay vì thay thế bằng bài khác."""
-              attempts = []
+              """Chỉ tải đúng video YouTube theo URL đã chọn, thử nhiều player_client."""
+              # Client mặc định (web + bộ giải JS) là cách duy nhất còn ổn định; android_vr cần PO Token (403), ios/tv chỉ còn SABR
+              attempts = [None]
               if cookie_file:
-                  attempts.append(None)
                   attempts.append(['--extractor-args', 'youtube:player_client=web,mweb'])
               attempts.extend([
                   ['--extractor-args', 'youtube:player_client=android_vr'],
                   ['--extractor-args', 'youtube:player_client=tv_embedded,mweb'],
-                  ['--extractor-args', 'youtube:player_client=ios,web_safari'],
-                  None,
               ])
               for args in attempts:
                   res = run_dl(url, args)
@@ -203,48 +356,110 @@ jobs:
                       return res
               return None
 
+          def find_matching(q: str, title: str, art: str, dur: float, sources=('sc', 'yt')) -> tuple[Path | None, str, str]:
+              """Tìm trên SoundCloud/YouTube, chỉ tải bản khớp đúng phiên bản. Trả (file, tên bài, lý do lỗi)."""
+              cands = []
+              if 'sc' in sources:
+                  cands += search('scsearch', q, 15)
+              if 'yt' in sources:
+                  cands += search('ytsearch', q, 10)
+              ok = []
+              for c in cands:
+                  score, why = evaluate(c, title, art, dur, q)
+                  tag = 'OK ' if why is None else 'BỎ'
+                  print(f"  [{tag}] {c['src']}: {c['title']} | {c['uploader']} | {fmt_dur(c['duration'])}" + (f' -> {why}' if why else f' (điểm {score:.0f})'))
+                  if why is None:
+                      # Theo điểm khớp; SoundCloud được cộng nhẹ vì GitHub Actions ít bị chặn hơn YouTube
+                      ok.append((-(score + (8 if c['src'] == 'SoundCloud' else 0)), score, c))
+              if not ok:
+                  label = f'"{title or q}"' + (f' ({fmt_dur(dur)})' if dur else '')
+                  return None, '', f'Không tìm thấy nguồn tải đúng bản {label} đã chọn trên {"/".join("SoundCloud" if s == "sc" else "YouTube" for s in sources)}.'
+              # Chỉ giữ các bản khớp gần bằng bản tốt nhất: nếu bản đúng nhất (vd. trên YouTube) tải lỗi
+              # thì báo lỗi, không lùi xuống bản na ná khác (vd. remix của người khác dài gần bằng)
+              best = max(x[1] for x in ok)
+              ok = [x for x in ok if x[1] >= best - 10]
+              ok.sort(key=lambda x: x[0])
+              for _, _, c in ok[:4]:
+                  is_yt = c['src'] == 'YouTube'
+                  f = download_exact_youtube(c['url']) if is_yt else run_dl(c['url'])
+                  if f:
+                      print(f"Đã chọn: {c['src']} - {c['title']} ({fmt_dur(c['duration'])})")
+                      return f, c['title'], ''
+              return None, '', 'Có tìm thấy đúng bản nhưng tải thất bại (YouTube đang chặn IP GitHub Actions — cần cập nhật YT_COOKIES). ' + (last_errors[-1] if last_errors else '')
+
+          def probe_duration(p: Path) -> float:
+              try:
+                  out = subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', str(p)],
+                                       capture_output=True, text=True, check=False).stdout.strip()
+                  return float(out)
+              except Exception:
+                  return 0.0
+
           is_url = bool(re.match(r'^https?://', query, re.I))
           is_yt_url = bool(re.match(r'^https?://(www\.|m\.|music\.)?(youtube\.com|youtu\.be)/', query, re.I))
           is_spotify_or_nct = bool(re.match(r'^https?://(open\.spotify\.com|(www\.|m\.)?nhaccuatui\.com)/', query, re.I))
-          yt_clients = ['--extractor-args', 'youtube:player_client=android_vr,tv_embedded']
 
           try:
               src = None
               fallback_title = ''
+              verify_dur = 0.0
 
               if is_url:
                   if is_yt_url:
                       fallback_title = fetch_yt_oembed_title(query)
                       src = download_exact_youtube(query)
                       if not src:
-                          sys.exit('Không tải được đúng video YouTube đã chọn (YouTube đang chặn IP GitHub Actions). Hãy thêm/cập nhật YT_COOKIES trong GitHub Secrets hoặc chọn bản từ tab SoundCloud.')
+                          yt_err = last_errors[-1] if last_errors else ''
+                          # Dự phòng: chỉ thay bằng bản SoundCloud nếu biết chắc thời lượng & tên để không tải nhầm phiên bản
+                          ref_title = exp_title or fallback_title
+                          if ref_title and exp_dur:
+                              print('YouTube bị chặn, tìm đúng bản trên SoundCloud để thay thế...')
+                              src, picked, why = find_matching(f'{ref_title} {exp_artist}'.strip(), ref_title, exp_artist, exp_dur, sources=('sc',))
+                              verify_dur = exp_dur
+                          if not src:
+                              hint = '' if cookie_file else ' Chưa có YT_COOKIES trong GitHub Secrets.'
+                              fail(f'YouTube chặn tải từ GitHub Actions ({yt_err or "không rõ lỗi"}).{hint} Hãy thêm/cập nhật YT_COOKIES hoặc chọn bản SoundCloud đúng phiên bản.')
                   elif is_spotify_or_nct:
-                      meta_title, meta_search = fetch_page_song_meta(query)
+                      meta_title, meta_artist, meta_search, meta_dur = fetch_page_song_meta(query)
                       if not meta_search:
-                          sys.exit('Không đọc được tên bài hát từ link Spotify/NhacCuaTui.')
+                          fail('Không đọc được tên bài hát từ link Spotify/NhacCuaTui.')
                       fallback_title = meta_title or meta_search
-                      print('Đã đọc tên bài từ Spotify/NCT, đang tải:', meta_search)
-                      src = run_dl(f'scsearch1:{meta_search}')
+                      print('Đã đọc tên bài từ Spotify/NCT:', meta_search, fmt_dur(meta_dur) if meta_dur else '')
+                      src, picked, why = find_matching(meta_search, meta_title, meta_artist, meta_dur)
+                      verify_dur = meta_dur
                       if not src:
-                          src = run_dl(f'ytsearch1:{meta_search}', yt_clients if not cookie_file else None)
+                          fail(why)
                   else:
                       src = run_dl(query)
               else:
-                  # Tìm theo tên bài hát: ưu tiên SoundCloud (không bị chặn bot trên GitHub Actions, không cần cookie)
-                  src = run_dl(f'scsearch1:{query}')
-                  if not src:
-                      print('Không thấy trên SoundCloud, thử tìm trên YouTube...')
-                      src = run_dl(f'ytsearch1:{query}', yt_clients if not cookie_file else None)
+                  if exp_title or exp_dur:
+                      # Bấm tải 1 bản cụ thể (vd. tab Nhạc MP3): tải đúng bản đó (cùng phiên bản + thời lượng)
+                      src, picked, why = find_matching(query, exp_title, exp_artist, exp_dur)
+                      verify_dur = exp_dur
+                      if not src:
+                          fail(why)
+                      fallback_title = exp_title or picked
+                  else:
+                      # Gõ tên rồi tải trực tiếp (không chọn bản nào): lấy kết quả đầu tiên như trước, không lọc
+                      src = run_dl(f'scsearch1:{query}')
+                      if not src:
+                          print('Không thấy trên SoundCloud, thử tìm trên YouTube...')
+                          src = run_dl(f'ytsearch1:{query}')
 
               if not src:
-                  sys.exit('Không tải được bài hát từ các nguồn khả dụng.')
+                  fail('Không tải được bài hát từ các nguồn khả dụng. ' + (last_errors[-1] if last_errors else ''))
+
+              if verify_dur:
+                  real = probe_duration(src)
+                  if real and abs(real - verify_dur) > max(8.0, verify_dur * 0.05):
+                      fail(f'File tải về dài {fmt_dur(real)} nhưng bản đã chọn dài {fmt_dur(verify_dur)} — khác phiên bản nên đã hủy.')
 
               def parse_sec(val: str):
                   v = (val or '').strip()
                   if not v:
                       return None
                   if not re.match(r'^\d+(:\d{1,2}){0,2}(\.\d+)?$', v):
-                      sys.exit(f'Định dạng thời gian cắt không hợp lệ: {v}')
+                      fail(f'Định dạng thời gian cắt không hợp lệ: {v}')
                   parts = v.split(':')
                   total = 0.0
                   for p in parts:
@@ -255,7 +470,7 @@ jobs:
               end_sec = parse_sec(os.environ.get('INPUT_END') or '')
               if start_sec is not None or end_sec is not None:
                   if start_sec is not None and end_sec is not None and end_sec <= start_sec:
-                      sys.exit('Thời gian kết thúc cắt phải lớn hơn thời gian bắt đầu.')
+                      fail('Thời gian kết thúc cắt phải lớn hơn thời gian bắt đầu.')
                   trimmed = tmp_dir / 'trimmed.mp3'
                   ff = ['ffmpeg', '-y', '-i', str(src)]
                   if start_sec is not None and start_sec > 0:
@@ -266,13 +481,13 @@ jobs:
                   print('Trimming audio:', ' '.join(ff))
                   tr = subprocess.run(ff, check=False)
                   if tr.returncode != 0 or not trimmed.exists() or trimmed.stat().st_size == 0:
-                      sys.exit('Cắt MP3 bằng ffmpeg thất bại.')
+                      fail('Cắt MP3 bằng ffmpeg thất bại.')
                   src = trimmed
 
               raw_bytes = src.read_bytes()
               size_mb = len(raw_bytes) / (1024 * 1024)
               if size_mb > 48:
-                  sys.exit(f'File quá lớn ({size_mb:.1f} MB > 48 MB).')
+                  fail(f'File quá lớn ({size_mb:.1f} MB > 48 MB).')
 
               default_name = sanitize(fallback_title or src.stem, 'bai-hat')
               final_base = sanitize(custom_title, default_name)
