@@ -1,0 +1,17 @@
+{
+  "checked_at": "2026-12-27T07:09:01Z",
+  "sources": {
+    "zing": {
+      "ok": true,
+      "detail": ""
+    },
+    "sc": {
+      "ok": true,
+      "detail": ""
+    },
+    "yt": {
+      "ok": false,
+      "detail": "ERROR: [youtube] jNQXAC9IVRw: Sign in to confirm you’re not a bot. This helps protect our community. Use --cookies-from-browser or --cookies for the authentication. See  https://github.com/yt-dlp/yt-d | chưa có YT_COOKIES"
+    }
+  }
+}
