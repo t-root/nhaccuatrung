@@ -2086,12 +2086,13 @@ document.querySelector('#folderInput').addEventListener('change', handleFolderIn
   function updateLinkHint() {
     const label = document.querySelector('label[for="downloadQueryInput"]');
     if (!label) return;
-    const names = Object.keys(LINK_NAMES).filter(linkUsable).map(k => LINK_NAMES[k]);
-    label.textContent = names.length ? `Link (${names.join(', ')}) hoặc tên bài hát` : 'Tên bài hát';
+    // Chỉ ghi những nguồn có tab (tìm và tải được); link nguồn khác vẫn dán được
+    const names = visibleSources().map(k => SOURCE_NAMES[k]);
+    label.textContent = names.length ? `Tên bài hát hoặc link (${names.join(', ')})` : 'Tên bài hát hoặc link nhạc';
   }
   function blockedSourcesNote() {
     if (!sourceStatus) return '';
-    const off = Object.keys(LINK_NAMES).filter(k => sourceStatus[k]?.ok === false).map(k => LINK_NAMES[k]);
+    const off = ['zing', 'sc', 'yt'].filter(k => sourceStatus[k]?.ok === false).map(k => SOURCE_NAMES[k]);
     return off.length ? `Đang ẩn nguồn không tải được: ${off.join(', ')}.` : '';
   }
   async function loadSourceStatus() {
