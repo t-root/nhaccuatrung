@@ -340,6 +340,84 @@ jobs:
                   })
               return out
 
+          # ---------- Zing MP3 (API web công khai, chữ ký theo yt-dlp PR #17154) ----------
+          ZING_KEY = 'X5BM3w8N7MKozC0B85o4KMlzLZKhV00y'
+          ZING_SECRET = b'acOrvUS15XRW2o9JksiK1KgQ6Vbds8ZW'
+          ZING_VERSION = '1.19.1'
+          ZING_SIGNED = ('ctime', 'id', 'type', 'page', 'count', 'version')
+          _zing = {}
+
+          def zing_call(slug: str, params: dict) -> dict:
+              import gzip, hashlib, hmac, http.cookiejar, random
+              if 'op' not in _zing:
+                  op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+                  # Zing chỉ phục vụ IP Việt Nam; gửi X-Forwarded-For IP VN giống tùy chọn geo-bypass của yt-dlp
+                  op.addheaders = [('User-Agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36'),
+                                   ('Referer', 'https://zingmp3.vn/'),
+                                   ('X-Forwarded-For', f'14.{random.randint(160, 191)}.{random.randint(0, 255)}.{random.randint(1, 254)}')]
+                  _zing['op'] = op
+              p = {**params, 'ctime': '1', 'version': ZING_VERSION}
+              signed = {k: v for k, v in sorted(p.items()) if k in ZING_SIGNED and v not in (None, '')}
+              h = ''.join(f'{urllib.parse.quote(str(k), safe="")}={urllib.parse.quote(str(v), safe="")}' for k, v in signed.items())
+              sig = hmac.new(ZING_SECRET, (slug + hashlib.sha256(h.encode()).hexdigest()).encode(), hashlib.sha512).hexdigest()
+              url = 'https://zingmp3.vn' + slug + '?' + urllib.parse.urlencode({**p, 'apiKey': ZING_KEY, 'sig': sig})
+              raw = _zing['op'].open(url, timeout=20).read()
+              return json.loads(gzip.decompress(raw) if raw[:2] == b'\x1f\x8b' else raw)
+
+          def zing_init():
+              if not _zing.get('ready'):
+                  _zing['ready'] = True
+                  try:
+                      zing_call('/api/v2/page/get/song', {'id': ''})  # lấy cookie phiên
+                  except Exception as e:
+                      print('Zing init lỗi:', e)
+
+          def zing_search(q: str, n: int = 10) -> list:
+              try:
+                  zing_init()
+                  d = zing_call('/api/v2/search', {'q': q, 'type': 'song', 'page': '1', 'count': str(n)})
+              except Exception as e:
+                  print('Tìm Zing lỗi:', e)
+                  return []
+              if d.get('err') != 0:
+                  print('Tìm Zing lỗi:', d.get('err'), d.get('msg'))
+                  return []
+              return [{'title': it.get('title') or '', 'uploader': it.get('artistsNames') or '', 'duration': it.get('duration'),
+                       'url': it.get('encodeId'), 'src': 'Zing'}
+                      for it in (d.get('data') or {}).get('items') or [] if it.get('encodeId')]
+
+          def zing_download(song_id: str, title: str = '') -> Path | None:
+              try:
+                  zing_init()
+                  d = zing_call('/api/v2/song/get/streaming', {'id': song_id})
+                  if d.get('err') != 0:
+                      last_errors.append(f'Zing: {d.get("msg")} (err {d.get("err")})')
+                      print('Zing streaming lỗi:', d.get('err'), d.get('msg'))
+                      return None
+                  links = d.get('data') or {}
+                  url = next((links[q] for q in ('320', '128') if str(links.get(q, '')).startswith('http')), None)
+                  if not url:
+                      last_errors.append('Zing: bài chỉ dành cho VIP')
+                      return None
+                  for f in tmp_dir.glob('*'):
+                      if f.is_file():
+                          f.unlink()
+                  out = tmp_dir / f'{sanitize(title, song_id)}.mp3'
+                  print('Tải Zing:', song_id, flush=True)
+                  out.write_bytes(_zing['op'].open(url, timeout=120).read())
+                  return out if out.stat().st_size > 100_000 else None
+              except Exception as e:
+                  last_errors.append(f'Zing: {e}')
+                  print('Tải Zing lỗi:', e)
+                  return None
+
+          def zing_song_title(song_id: str) -> str:
+              try:
+                  zing_init()
+                  d = zing_call('/api/v2/page/get/song', {'id': song_id})
+                  return ((d.get('data') or {}).get('title') or '').strip()
+              except Exception:
+                  return ''
           def download_exact_youtube(url: str) -> Path | None:
               """Chỉ tải đúng video YouTube theo URL đã chọn, thử nhiều player_client."""
               # Client mặc định (web + bộ giải JS) là cách duy nhất còn ổn định; android_vr cần PO Token (403), ios/tv chỉ còn SABR
@@ -356,9 +434,11 @@ jobs:
                       return res
               return None
 
-          def find_matching(q: str, title: str, art: str, dur: float, sources=('sc', 'yt')) -> tuple[Path | None, str, str]:
-              """Tìm trên SoundCloud/YouTube, chỉ tải bản khớp đúng phiên bản. Trả (file, tên bài, lý do lỗi)."""
+          def find_matching(q: str, title: str, art: str, dur: float, sources=('zing', 'sc', 'yt')) -> tuple[Path | None, str, str]:
+              """Tìm trên Zing/SoundCloud/YouTube, chỉ tải bản khớp đúng phiên bản. Trả (file, tên bài, lý do lỗi)."""
               cands = []
+              if 'zing' in sources:
+                  cands += zing_search(q, 10)
               if 'sc' in sources:
                   cands += search('scsearch', q, 15)
               if 'yt' in sources:
@@ -369,23 +449,27 @@ jobs:
                   tag = 'OK ' if why is None else 'BỎ'
                   print(f"  [{tag}] {c['src']}: {c['title']} | {c['uploader']} | {fmt_dur(c['duration'])}" + (f' -> {why}' if why else f' (điểm {score:.0f})'))
                   if why is None:
-                      # Theo điểm khớp; SoundCloud được cộng nhẹ vì GitHub Actions ít bị chặn hơn YouTube
-                      ok.append((-(score + (8 if c['src'] == 'SoundCloud' else 0)), score, c))
+                      # Theo điểm khớp; Zing (bản chính thức) và SoundCloud được cộng nhẹ vì GitHub Actions ít bị chặn hơn YouTube
+                      ok.append((-(score + {'Zing': 12, 'SoundCloud': 8}.get(c['src'], 0)), score, c))
               if not ok:
                   label = f'"{title or q}"' + (f' ({fmt_dur(dur)})' if dur else '')
-                  return None, '', f'Không tìm thấy nguồn tải đúng bản {label} đã chọn trên {"/".join("SoundCloud" if s == "sc" else "YouTube" for s in sources)}.'
+                  return None, '', f'Không tìm thấy nguồn tải đúng bản {label} đã chọn trên {"/".join({"zing": "Zing", "sc": "SoundCloud", "yt": "YouTube"}[s] for s in sources)}.'
               # Chỉ giữ các bản khớp gần bằng bản tốt nhất: nếu bản đúng nhất (vd. trên YouTube) tải lỗi
               # thì báo lỗi, không lùi xuống bản na ná khác (vd. remix của người khác dài gần bằng)
               best = max(x[1] for x in ok)
               ok = [x for x in ok if x[1] >= best - 10]
               ok.sort(key=lambda x: x[0])
               for _, _, c in ok[:4]:
-                  is_yt = c['src'] == 'YouTube'
-                  f = download_exact_youtube(c['url']) if is_yt else run_dl(c['url'])
+                  if c['src'] == 'Zing':
+                      f = zing_download(c['url'], c['title'])
+                  elif c['src'] == 'YouTube':
+                      f = download_exact_youtube(c['url'])
+                  else:
+                      f = run_dl(c['url'])
                   if f:
                       print(f"Đã chọn: {c['src']} - {c['title']} ({fmt_dur(c['duration'])})")
                       return f, c['title'], ''
-              return None, '', 'Có tìm thấy đúng bản nhưng tải thất bại (YouTube đang chặn IP GitHub Actions — cần cập nhật YT_COOKIES). ' + (last_errors[-1] if last_errors else '')
+              return None, '', 'Có tìm thấy đúng bản nhưng tải thất bại (Zing chặn IP nước ngoài / YouTube chặn IP GitHub Actions — cần YT_COOKIES). ' + (last_errors[-1] if last_errors else '')
 
           def probe_duration(p: Path) -> float:
               try:
@@ -398,6 +482,7 @@ jobs:
           is_url = bool(re.match(r'^https?://', query, re.I))
           is_yt_url = bool(re.match(r'^https?://(www\.|m\.|music\.)?(youtube\.com|youtu\.be)/', query, re.I))
           is_spotify_or_nct = bool(re.match(r'^https?://(open\.spotify\.com|(www\.|m\.)?nhaccuatui\.com)/', query, re.I))
+          m_zing = re.match(r'^https?://(?:mp3\.zing|zingmp3)\.vn/(?:bai-hat/[^/?#]+|embed/song)/(\w+)', query, re.I)
 
           try:
               src = None
@@ -413,12 +498,17 @@ jobs:
                           # Dự phòng: chỉ thay bằng bản SoundCloud nếu biết chắc thời lượng & tên để không tải nhầm phiên bản
                           ref_title = exp_title or fallback_title
                           if ref_title and exp_dur:
-                              print('YouTube bị chặn, tìm đúng bản trên SoundCloud để thay thế...')
-                              src, picked, why = find_matching(f'{ref_title} {exp_artist}'.strip(), ref_title, exp_artist, exp_dur, sources=('sc',))
+                              print('YouTube bị chặn, tìm đúng bản trên Zing/SoundCloud để thay thế...')
+                              src, picked, why = find_matching(f'{ref_title} {exp_artist}'.strip(), ref_title, exp_artist, exp_dur, sources=('zing', 'sc'))
                               verify_dur = exp_dur
                           if not src:
                               hint = '' if cookie_file else ' Chưa có YT_COOKIES trong GitHub Secrets.'
                               fail(f'YouTube chặn tải từ GitHub Actions ({yt_err or "không rõ lỗi"}).{hint} Hãy thêm/cập nhật YT_COOKIES hoặc chọn bản SoundCloud đúng phiên bản.')
+                  elif m_zing:
+                      fallback_title = zing_song_title(m_zing.group(1))
+                      src = zing_download(m_zing.group(1), fallback_title)
+                      if not src:
+                          fail('Không tải được bài từ Zing MP3. ' + (last_errors[-1] if last_errors else ''))
                   elif is_spotify_or_nct:
                       meta_title, meta_artist, meta_search, meta_dur = fetch_page_song_meta(query)
                       if not meta_search:

@@ -1,0 +1,144 @@
+name: Check Sources
+
+# Tự kiểm tra từ chính máy chủ GitHub Actions xem nguồn nào tải được (Zing, SoundCloud, YouTube),
+# ghi vào sources.json để app chỉ hiện tab của các nguồn đang tải được.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 */6 * * *'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/check-sources.yml'
+      - '.github/workflows/download-music.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: check-sources
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Install latest yt-dlp
+        run: |
+          sudo curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux -o /usr/local/bin/yt-dlp
+          sudo chmod a+rx /usr/local/bin/yt-dlp
+          yt-dlp --version
+
+      - name: Check sources and update sources.json
+        env:
+          YT_COOKIES: ${{ secrets.YT_COOKIES }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_BRANCH: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import base64, datetime, gzip, hashlib, hmac, http.cookiejar, json, os, random, re, shutil, subprocess, urllib.error, urllib.parse, urllib.request
+          from pathlib import Path
+
+          cookie_file = None
+          if (os.environ.get('YT_COOKIES') or '').strip():
+              cookie_file = Path('/tmp/yt_cookies.txt')
+              cookie_file.write_text(os.environ['YT_COOKIES'].strip(), encoding='utf-8')
+          has_node = shutil.which('node') is not None
+
+          def ytdlp_ok(target: str, extra=None) -> tuple[bool, str]:
+              cmd = ['yt-dlp', '--simulate', '--no-playlist', '-f', 'ba/b', '--no-warnings']
+              if has_node:
+                  cmd += ['--js-runtimes', 'node']
+              if extra:
+                  cmd += extra
+              if cookie_file:
+                  cmd += ['--cookies', str(cookie_file)]
+              cmd.append(target)
+              try:
+                  p = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=90)
+              except subprocess.TimeoutExpired:
+                  return False, 'quá thời gian'
+              err = [l for l in (p.stdout + p.stderr).splitlines() if l.startswith('ERROR')]
+              return p.returncode == 0, (err[-1][:200] if err else '')
+
+          # ---- Zing (cùng cách ký như download-music.yml) ----
+          ZING_KEY = 'X5BM3w8N7MKozC0B85o4KMlzLZKhV00y'
+          ZING_SECRET = b'acOrvUS15XRW2o9JksiK1KgQ6Vbds8ZW'
+          ZING_SIGNED = ('ctime', 'id', 'type', 'page', 'count', 'version')
+          op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+          op.addheaders = [('User-Agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36'),
+                           ('Referer', 'https://zingmp3.vn/'),
+                           ('X-Forwarded-For', f'14.{random.randint(160, 191)}.{random.randint(0, 255)}.{random.randint(1, 254)}')]
+
+          def zing_call(slug, params):
+              p = {**params, 'ctime': '1', 'version': '1.19.1'}
+              signed = {k: v for k, v in sorted(p.items()) if k in ZING_SIGNED and v not in (None, '')}
+              h = ''.join(f'{urllib.parse.quote(str(k), safe="")}={urllib.parse.quote(str(v), safe="")}' for k, v in signed.items())
+              sig = hmac.new(ZING_SECRET, (slug + hashlib.sha256(h.encode()).hexdigest()).encode(), hashlib.sha512).hexdigest()
+              raw = op.open('https://zingmp3.vn' + slug + '?' + urllib.parse.urlencode({**p, 'apiKey': ZING_KEY, 'sig': sig}), timeout=20).read()
+              return json.loads(gzip.decompress(raw) if raw[:2] == b'\x1f\x8b' else raw)
+
+          def check_zing() -> tuple[bool, str]:
+              try:
+                  zing_call('/api/v2/page/get/song', {'id': ''})
+                  s = zing_call('/api/v2/search', {'q': 'Lặng Nhìn Lá Rơi', 'type': 'song', 'page': '1', 'count': '5'})
+                  items = (s.get('data') or {}).get('items') or []
+                  if s.get('err') != 0 or not items:
+                      return False, f'tìm kiếm lỗi: {s.get("msg")} ({s.get("err")})'
+                  st = zing_call('/api/v2/song/get/streaming', {'id': items[0]['encodeId']})
+                  url = str((st.get('data') or {}).get('128') or '')
+                  if st.get('err') != 0 or not url.startswith('http'):
+                      return False, f'không lấy được link nhạc: {st.get("msg")} ({st.get("err")})'
+                  req = urllib.request.Request(url, headers={'Range': 'bytes=0-65535', 'User-Agent': 'Mozilla/5.0'})
+                  data = op.open(req, timeout=30).read()
+                  return (len(data) > 1000, '' if len(data) > 1000 else 'file rỗng')
+              except Exception as e:
+                  return False, str(e)[:200]
+
+          results = {}
+          ok, why = check_zing(); results['zing'] = {'ok': ok, 'detail': why}
+          ok, why = ytdlp_ok('scsearch1:Lặng Nhìn Lá Rơi'); results['sc'] = {'ok': ok, 'detail': why}
+          ok, why = ytdlp_ok('https://www.youtube.com/watch?v=jNQXAC9IVRw')
+          if not ok and cookie_file:
+              ok2, why2 = ytdlp_ok('https://www.youtube.com/watch?v=jNQXAC9IVRw', ['--extractor-args', 'youtube:player_client=web,mweb'])
+              ok, why = (ok2, why2) if ok2 else (ok, why)
+          results['yt'] = {'ok': ok, 'detail': why if ok else (why + ('' if cookie_file else ' | chưa có YT_COOKIES')).strip(' |')}
+          for k, v in results.items():
+              print(f"{k}: {'OK' if v['ok'] else 'BỊ CHẶN'} {v['detail']}")
+              if not v['ok']:
+                  print(f"::warning title=Nguồn {k} không tải được::{v['detail']}")
+
+          # ---- Ghi sources.json (chỉ commit khi trạng thái thay đổi để không làm rác lịch sử) ----
+          repo = os.environ['GITHUB_REPOSITORY']
+          branch = os.environ.get('GITHUB_BRANCH') or 'main'
+          headers = {'Accept': 'application/vnd.github+json', 'Authorization': f"Bearer {os.environ['GITHUB_TOKEN']}",
+                     'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'nhaccuatrung-actions'}
+          api_url = f'https://api.github.com/repos/{repo}/contents/sources.json'
+          old, sha = None, None
+          try:
+              with urllib.request.urlopen(urllib.request.Request(f'{api_url}?ref={branch}', headers=headers), timeout=30) as r:
+                  meta = json.loads(r.read())
+                  sha = meta.get('sha')
+                  old = json.loads(base64.b64decode(meta.get('content') or '').decode('utf-8') or '{}')
+          except urllib.error.HTTPError as e:
+              if e.code != 404:
+                  raise
+          state = {k: v['ok'] for k, v in results.items()}
+          if old and {k: (old.get('sources') or {}).get(k, {}).get('ok') for k in state} == state:
+              print('Trạng thái nguồn không đổi, không commit.')
+          else:
+              doc = {'checked_at': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'), 'sources': results}
+              payload = {'message': 'Update sources.json: ' + ', '.join(f"{k}={'on' if v else 'off'}" for k, v in state.items()),
+                         'content': base64.b64encode((json.dumps(doc, ensure_ascii=False, indent=2) + '\n').encode('utf-8')).decode('ascii'),
+                         'branch': branch}
+              if sha:
+                  payload['sha'] = sha
+              req = urllib.request.Request(api_url, data=json.dumps(payload).encode('utf-8'), method='PUT',
+                                           headers={**headers, 'Content-Type': 'application/json'})
+              with urllib.request.urlopen(req, timeout=60) as r:
+                  print('Đã cập nhật sources.json:', state)
+          if cookie_file and cookie_file.exists():
+              cookie_file.unlink()
+          PY

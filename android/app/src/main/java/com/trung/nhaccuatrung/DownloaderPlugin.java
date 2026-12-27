@@ -78,6 +78,130 @@ public class DownloaderPlugin extends Plugin {
         return "";
     }
 
+    // ---------- Zing MP3: API web công khai, chữ ký giống download-music.yml (yt-dlp PR #17154) ----------
+    private static final String ZING_KEY = "X5BM3w8N7MKozC0B85o4KMlzLZKhV00y";
+    private static final String ZING_SECRET = "acOrvUS15XRW2o9JksiK1KgQ6Vbds8ZW";
+    private static final String ZING_VERSION = "1.19.1";
+    private static final java.util.Set<String> ZING_SIGNED = new java.util.HashSet<>(Arrays.asList("ctime", "id", "type", "page", "count", "version"));
+    private static volatile String zingCookie = "";
+
+    private static String hex(byte[] bytes) {
+        StringBuilder sb = new StringBuilder();
+        for (byte b : bytes) sb.append(String.format("%02x", b));
+        return sb.toString();
+    }
+
+    private static String pctEncode(String s) throws Exception {
+        return java.net.URLEncoder.encode(s, "UTF-8").replace("+", "%20");
+    }
+
+    private static org.json.JSONObject zingCall(String slug, java.util.Map<String, String> params) throws Exception {
+        java.util.TreeMap<String, String> p = new java.util.TreeMap<>(params);
+        p.put("ctime", "1");
+        p.put("version", ZING_VERSION);
+        StringBuilder toHash = new StringBuilder();
+        for (java.util.Map.Entry<String, String> e : p.entrySet()) {
+            if (ZING_SIGNED.contains(e.getKey()) && !e.getValue().isEmpty()) toHash.append(pctEncode(e.getKey())).append('=').append(pctEncode(e.getValue()));
+        }
+        String sha = hex(java.security.MessageDigest.getInstance("SHA-256").digest(toHash.toString().getBytes("UTF-8")));
+        javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA512");
+        mac.init(new javax.crypto.spec.SecretKeySpec(ZING_SECRET.getBytes("UTF-8"), "HmacSHA512"));
+        String sig = hex(mac.doFinal((slug + sha).getBytes("UTF-8")));
+        StringBuilder url = new StringBuilder("https://zingmp3.vn").append(slug).append('?');
+        for (java.util.Map.Entry<String, String> e : p.entrySet()) url.append(pctEncode(e.getKey())).append('=').append(pctEncode(e.getValue())).append('&');
+        url.append("apiKey=").append(ZING_KEY).append("&sig=").append(sig);
+        java.net.HttpURLConnection conn = (java.net.HttpURLConnection) new java.net.URL(url.toString()).openConnection();
+        conn.setConnectTimeout(8000);
+        conn.setReadTimeout(10000);
+        conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36");
+        conn.setRequestProperty("Referer", "https://zingmp3.vn/");
+        if (!zingCookie.isEmpty()) conn.setRequestProperty("Cookie", zingCookie);
+        try (java.io.InputStream in = conn.getInputStream();
+             java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream()) {
+            java.util.List<String> setCookies = conn.getHeaderFields().get("Set-Cookie");
+            if (setCookies != null && !setCookies.isEmpty()) {
+                StringBuilder ck = new StringBuilder();
+                for (String c : setCookies) { if (ck.length() > 0) ck.append("; "); ck.append(c.split(";", 2)[0]); }
+                zingCookie = ck.toString();
+            }
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            return new org.json.JSONObject(out.toString("UTF-8"));
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    private static void zingEnsureCookie() {
+        if (!zingCookie.isEmpty()) return;
+        try { zingCall("/api/v2/page/get/song", java.util.Collections.singletonMap("id", "")); } catch (Exception ignored) { }
+    }
+
+    /** Tìm bài hát trên Zing MP3 (native nên không bị CORS). Mỗi kết quả có url = link bài trên zingmp3.vn. */
+    @PluginMethod
+    public void searchZing(PluginCall call) {
+        String query = call.getString("query", "").trim();
+        int limit = Math.max(1, Math.min(30, call.getInt("limit", 20)));
+        new Thread(() -> {
+            JSArray items = new JSArray();
+            try {
+                if (!query.isEmpty()) {
+                    zingEnsureCookie();
+                    java.util.Map<String, String> params = new java.util.HashMap<>();
+                    params.put("q", query);
+                    params.put("type", "song");
+                    params.put("page", "1");
+                    params.put("count", String.valueOf(limit));
+                    org.json.JSONObject json = zingCall("/api/v2/search", params);
+                    org.json.JSONObject data = json.optJSONObject("data");
+                    org.json.JSONArray arr = data != null ? data.optJSONArray("items") : null;
+                    if (json.optInt("err", -1) == 0 && arr != null) {
+                        for (int i = 0; i < arr.length(); i++) {
+                            org.json.JSONObject t = arr.optJSONObject(i);
+                            if (t == null) continue;
+                            String id = t.optString("encodeId", "");
+                            String link = t.optString("link", "");
+                            if (id.isEmpty() || link.isEmpty()) continue;
+                            JSObject item = new JSObject();
+                            item.put("id", id);
+                            item.put("title", t.optString("title", ""));
+                            item.put("author", t.optString("artistsNames", ""));
+                            item.put("duration", t.optInt("duration", 0));
+                            item.put("thumb", t.optString("thumbnail", ""));
+                            item.put("url", "https://zingmp3.vn" + link);
+                            items.put(item);
+                        }
+                    }
+                }
+            } catch (Exception ignored) { }
+            JSObject ret = new JSObject();
+            ret.put("items", items);
+            call.resolve(ret);
+        }).start();
+    }
+
+    /** Lấy link nghe thử (128kbps) của một bài Zing theo encodeId. */
+    @PluginMethod
+    public void zingStream(PluginCall call) {
+        String id = call.getString("id", "").trim();
+        new Thread(() -> {
+            JSObject ret = new JSObject();
+            try {
+                zingEnsureCookie();
+                org.json.JSONObject json = zingCall("/api/v2/song/get/streaming", java.util.Collections.singletonMap("id", id));
+                org.json.JSONObject data = json.optJSONObject("data");
+                String url = data != null ? data.optString("128", "") : "";
+                ret.put("url", url.startsWith("http") ? url : "");
+                ret.put("error", json.optInt("err", -1) == 0 ? "" : json.optString("msg", ""));
+            } catch (Exception e) {
+                ret.put("url", "");
+                ret.put("error", String.valueOf(e.getMessage()));
+            }
+            call.resolve(ret);
+        }).start();
+    }
+
     /** Tìm bài hát trực tiếp trên SoundCloud (chạy native nên không bị CORS trên APK). */
     @PluginMethod
     public void searchSoundCloud(PluginCall call) {

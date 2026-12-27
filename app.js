@@ -2034,11 +2034,49 @@ document.querySelector('#folderInput').addEventListener('change', handleFolderIn
     if (confirmBtn) confirmBtn.hidden = !showDirect;
   }
 
-  // Trên trình duyệt web, SoundCloud bị chặn CORS nên ẩn tab tìm SoundCloud (vẫn dán link SoundCloud trực tiếp được)
-  if (!isNativeApp && sourceTabs) {
-    const scTab = sourceTabs.querySelector('[data-dl-source="sc"]');
-    if (scTab) scTab.hidden = true;
+  // Trạng thái nguồn do workflow "Check Sources" tự kiểm tra từ GitHub Actions (sources.json). Chưa có thông tin = coi như tải được.
+  let sourceStatus = null;
+  const SOURCE_NAMES = { zing: 'Zing MP3', sc: 'SoundCloud', yt: 'YouTube', mp3: 'Nhạc MP3' };
+  function sourceUsable(src) {
+    const ok = key => !sourceStatus || sourceStatus[key]?.ok !== false;
+    // Trên trình duyệt web, Zing/SoundCloud bị chặn CORS nên chỉ tìm được trong APK (vẫn dán link trực tiếp được)
+    if (src === 'zing') return isNativeApp && ok('zing');
+    if (src === 'sc') return isNativeApp && ok('sc');
+    if (src === 'yt') return ok('yt');
+    if (src === 'mp3') return ok('zing') || ok('sc') || ok('yt'); // tab MP3 tải qua Zing/SoundCloud/YouTube
+    return true;
   }
+  function visibleSources() {
+    return ['zing', 'sc', 'yt', 'mp3'].filter(sourceUsable);
+  }
+  function applySourceTabs() {
+    if (!sourceTabs) return;
+    sourceTabs.querySelectorAll('[data-dl-source]').forEach(btn => {
+      const src = btn.dataset.dlSource;
+      btn.hidden = src !== 'all' && !sourceUsable(src);
+    });
+    if (searchSource !== 'all' && !sourceUsable(searchSource)) {
+      searchSource = 'all';
+      sourceTabs.querySelectorAll('[data-dl-source]').forEach(b => b.classList.toggle('active', b.dataset.dlSource === 'all'));
+    }
+  }
+  function blockedSourcesNote() {
+    if (!sourceStatus) return '';
+    const off = ['zing', 'sc', 'yt'].filter(k => sourceStatus[k]?.ok === false).map(k => SOURCE_NAMES[k]);
+    return off.length ? `Đang ẩn nguồn không tải được: ${off.join(', ')}.` : '';
+  }
+  async function loadSourceStatus() {
+    if (!githubRepo) return;
+    try {
+      const res = await fetch(`https://raw.githubusercontent.com/${githubRepo.owner}/${githubRepo.name}/${githubBranch}/sources.json?t=${Date.now()}`, { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data && typeof data.sources === 'object') sourceStatus = data.sources;
+    } catch { /* không đọc được thì giữ nguyên: hiện mọi tab */ }
+    applySourceTabs();
+    if (!statusText.textContent) setStatus(blockedSourcesNote());
+  }
+  applySourceTabs();
 
   function setStatus(msg) {
     statusText.textContent = msg || '';
@@ -2061,8 +2099,10 @@ document.querySelector('#folderInput').addEventListener('change', handleFolderIn
     const ytCount = searchResults.filter(i => i.source === 'yt').length;
     const scCount = searchResults.filter(i => i.source === 'sc').length;
     const mp3Count = searchResults.filter(i => i.source === 'mp3').length;
+    const zingCount = searchResults.filter(i => i.source === 'zing').length;
     const labels = {
       all: searchResults.length ? `Tất cả (${searchResults.length})` : 'Tất cả',
+      zing: zingCount ? `Zing (${zingCount})` : 'Zing MP3',
       yt: ytCount ? `YT (${ytCount})` : 'YouTube',
       sc: scCount ? `SC (${scCount})` : 'SoundCloud',
       mp3: mp3Count ? `MP3 (${mp3Count})` : 'Nhạc MP3'
@@ -2282,7 +2322,7 @@ document.querySelector('#folderInput').addEventListener('change', handleFolderIn
       const active = selectedResult && selectedResult.id === item.id;
       const isPrev = previewingId === item.id;
       const meta = [item.author, item.duration ? formatTime(item.duration) : ''].filter(Boolean).join(' · ');
-      const canPreview = Boolean(item.videoId || item.previewUrl || (item.source === 'sc' && isSoundCloudUrl(item.query)));
+      const canPreview = Boolean(item.videoId || item.previewUrl || item.zingId || (item.source === 'sc' && isSoundCloudUrl(item.query)));
       return `<div class="download-result-wrap" data-dl-wrap="${idx}">`
         + `<div class="download-result-item${active ? ' is-selected' : ''}" role="button" tabindex="0" data-dl-idx="${idx}">`
         + `<img class="download-result-thumb" src="${esc(item.thumb || LOGO_URL)}" alt="" loading="lazy">`
@@ -2333,6 +2373,20 @@ document.querySelector('#folderInput').addEventListener('change', handleFolderIn
         if (!picked) return;
         const switched = !selectedResult || selectedResult.id !== picked.id;
         selectedResult = picked;
+        // Zing: lấy link nghe thử khi cần (link có hạn nên không lấy sẵn cho mọi kết quả)
+        if (picked.zingId && !picked.previewUrl && (previewBtn || switched) && previewingId !== picked.id) {
+          setStatus('Đang lấy bản nghe thử từ Zing...');
+          zingPreviewUrl(picked.zingId).then(url => {
+            if (!url) return setStatus('Không lấy được bản nghe thử Zing (vẫn bấm “↓ Tải” được).');
+            picked.previewUrl = url;
+            if (!audio.paused) audio.pause();
+            previewRange = null;
+            previewingId = picked.id;
+            renderSearchResults();
+            setStatus(`Đã chọn (${picked.sourceLabel}): ${picked.title}`);
+          });
+          return;
+        }
         if (switched) previewRange = null;
         if (previewBtn) {
           if (previewingId === picked.id) {
@@ -2401,6 +2455,37 @@ document.querySelector('#folderInput').addEventListener('change', handleFolderIn
     return searchPiped(q, 'videos', 'yt', 'YT');
   }
 
+  function nativeDownloader() {
+    return isNativeApp ? (window.Capacitor?.Plugins?.Downloader || window.Capacitor?.registerPlugin?.('Downloader')) : null;
+  }
+
+  async function searchZing(q) {
+    const plugin = nativeDownloader();
+    if (!plugin?.searchZing) return [];
+    try {
+      const res = await plugin.searchZing({ query: q, limit: 20 });
+      return (res?.items || [])
+        .filter(item => item.url && item.title)
+        .map(item => ({
+          id: 'zing:' + item.id,
+          source: 'zing',
+          sourceLabel: 'Zing',
+          zingId: item.id,
+          title: item.title,
+          author: item.author || '',
+          duration: Number.isFinite(item.duration) && item.duration > 0 ? item.duration : 0,
+          thumb: item.thumb || '',
+          query: item.url
+        }));
+    } catch { return []; }
+  }
+
+  async function zingPreviewUrl(id) {
+    const plugin = nativeDownloader();
+    if (!plugin?.zingStream) return '';
+    try { return (await plugin.zingStream({ id }))?.url || ''; } catch { return ''; }
+  }
+
   async function searchSoundCloud(q) {
     if (!isNativeApp) return [];
     const plugin = window.Capacitor?.Plugins?.Downloader || window.Capacitor?.registerPlugin?.('Downloader');
@@ -2462,9 +2547,8 @@ document.querySelector('#folderInput').addEventListener('change', handleFolderIn
       selectedResult = null;
       closePreview();
     }
-    const desired = searchSource === 'all'
-      ? (isNativeApp ? ['sc', 'yt', 'mp3'] : ['yt', 'mp3'])
-      : [searchSource];
+    const desired = searchSource === 'all' ? visibleSources() : [searchSource];
+    if (!desired.length) { setStatus('Hiện không có nguồn nào tải được. Hãy thử lại sau.'); return; }
     const toFetch = onlyMissing ? desired.filter(s => !fetchedSources.has(s)) : desired;
     if (!toFetch.length) {
       renderSearchResults();
@@ -2479,7 +2563,7 @@ document.querySelector('#folderInput').addEventListener('change', handleFolderIn
     }
     updateTabCounts();
     resultsList.hidden = false;
-    const sourceNames = { yt: 'YouTube', sc: 'SoundCloud', mp3: 'Nhạc MP3' };
+    const sourceNames = SOURCE_NAMES;
     const loadingText = toFetch.length === 1
       ? `Đang tìm trên ${sourceNames[toFetch[0]]}...`
       : `Đang tìm từ ${toFetch.map(s => sourceNames[s]).join(', ')}...`;
@@ -2487,7 +2571,7 @@ document.querySelector('#folderInput').addEventListener('change', handleFolderIn
     searchBtn.disabled = true;
     setStatus('');
     try {
-      const fetchers = { yt: searchYouTube, sc: searchSoundCloud, mp3: searchMp3 };
+      const fetchers = { zing: searchZing, yt: searchYouTube, sc: searchSoundCloud, mp3: searchMp3 };
       const resultsBySource = {};
       await Promise.all(toFetch.map(async src => {
         resultsBySource[src] = await fetchers[src](q);
@@ -2496,13 +2580,15 @@ document.querySelector('#folderInput').addEventListener('change', handleFolderIn
       toFetch.forEach(s => fetchedSources.add(s));
       const kept = searchResults.filter(item => !toFetch.includes(item.source));
       const buckets = {
+        zing: resultsBySource.zing || kept.filter(i => i.source === 'zing'),
         sc: resultsBySource.sc || kept.filter(i => i.source === 'sc'),
         yt: resultsBySource.yt || kept.filter(i => i.source === 'yt'),
         mp3: resultsBySource.mp3 || kept.filter(i => i.source === 'mp3')
       };
       const merged = [];
-      const maxLen = Math.max(buckets.sc.length, buckets.yt.length, buckets.mp3.length);
+      const maxLen = Math.max(buckets.zing.length, buckets.sc.length, buckets.yt.length, buckets.mp3.length);
       for (let i = 0; i < maxLen; i++) {
+        if (buckets.zing[i]) merged.push(buckets.zing[i]);
         if (buckets.sc[i]) merged.push(buckets.sc[i]);
         if (buckets.yt[i]) merged.push(buckets.yt[i]);
         if (buckets.mp3[i]) merged.push(buckets.mp3[i]);
@@ -2539,6 +2625,9 @@ document.querySelector('#folderInput').addEventListener('change', handleFolderIn
     syncDirectControls(false);
     setStatus('');
     confirmBtn.disabled = false;
+    applySourceTabs();
+    setStatus(blockedSourcesNote());
+    loadSourceStatus();
     dialog.showModal();
     setTimeout(() => queryInput.focus(), 60);
   }
